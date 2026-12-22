@@ -28,7 +28,7 @@ const TODO_ICON_SVG = '<path d="M12 54 L38 80 L88 22" fill="none" stroke="curren
 //       - [ ] шаг
 //       строка заметки
 const TD_TASK_RE = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s+(.*)$/;
-const TD_FIELD_RE = /\s+(⏫️?|(📅|➕|✅️?) (\d{4}-\d{2}-\d{2})|🆔 ([\w-]+)|🔁 every (weekday|day|week|month|year)(?: on the (\d{1,2})(?:st|nd|rd|th))?|⏰ (\d{4}-\d{2}-\d{2} \d{2}:\d{2}))\s*$/u;
+const TD_FIELD_RE = /\s+(⏫️?|(📅|➕|✅️?) (\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2}))?|🆔 ([\w-]+)|🔁 every (weekday|day|week|month|year)(?: on the (\d{1,2})(?:st|nd|rd|th))?|⏰ (\d{4}-\d{2}-\d{2} \d{2}:\d{2}))\s*$/u;
 // Повтор задачи: ключ (как в плагине Tasks: «🔁 every week») и название
 const TD_REPEAT = [['', 'Не повторять'], ['day', 'Ежедневно'], ['weekday', 'По будням'], ['week', 'Еженедельно'], ['month', 'Ежемесячно'], ['year', 'Ежегодно']];
 const TD_MSK = 3 * 3600e3; // Microsoft хранит даты в UTC, переводим в московские (UTC+3)
@@ -56,17 +56,17 @@ function tdSafeName(name) { return String(name || '').replace(/[\\/:*?"<>|#^[\]]
 
 // Разбор строки задачи: поля снимаются с конца строки, остаток — название
 function tdParseTask(text, mark) {
-  const t = { id: '', title: '', done: mark.toLowerCase() === 'x', important: false, repeat: '', repeatDay: 0, due: '', remind: '', created: '', doneDate: '', steps: [], note: '' };
+  const t = { id: '', title: '', done: mark.toLowerCase() === 'x', important: false, repeat: '', repeatDay: 0, due: '', dueTime: '', remind: '', created: '', doneDate: '', doneTime: '', steps: [], note: '' };
   let s = text, m;
   while ((m = s.match(TD_FIELD_RE))) {
     const f = m[2] ? m[2].replace('️', '') : m[1];
     if (f.startsWith('⏫')) t.important = true;
-    else if (f === '📅') t.due = m[3];
+    else if (f === '📅') { t.due = m[3]; t.dueTime = m[4] || ''; }
     else if (f === '➕') t.created = m[3];
-    else if (f === '✅') t.doneDate = m[3];
-    else if (m[4]) t.id = m[4];
-    else if (m[5]) { t.repeat = m[5]; t.repeatDay = Number(m[6]) || 0; }
-    else if (m[7]) t.remind = m[7];
+    else if (f === '✅') { t.doneDate = m[3]; t.doneTime = m[4] || ''; }
+    else if (m[5]) t.id = m[5];
+    else if (m[6]) { t.repeat = m[6]; t.repeatDay = Number(m[7]) || 0; }
+    else if (m[8]) t.remind = m[8];
     s = s.slice(0, m.index);
   }
   t.title = s.trim();
@@ -104,10 +104,10 @@ function tdSerialize(list) {
     let s = `- [${t.done ? 'x' : ' '}] ${t.title.replace(/\s*\n\s*/g, ' ') || 'Без названия'}`;
     if (t.important) s += ' ⏫';
     if (t.repeat) s += ' 🔁 every ' + t.repeat + (t.repeatDay ? ` on the ${t.repeatDay}${tdOrd(t.repeatDay)}` : '');
-    if (t.due) s += ' 📅 ' + t.due;
+    if (t.due) s += ' 📅 ' + t.due + (t.dueTime ? ' ' + t.dueTime : '');
     if (t.remind) s += ' ⏰ ' + t.remind;
     if (t.created) s += ' ➕ ' + t.created;
-    if (t.done && t.doneDate) s += ' ✅ ' + t.doneDate;
+    if (t.done && t.doneDate) s += ' ✅ ' + t.doneDate + (t.doneTime ? ' ' + t.doneTime : '');
     out.push(s + ' 🆔 ' + t.id);
     for (const st of t.steps) out.push(`    - [${st.done ? 'x' : ' '}] ${st.text.replace(/\s*\n\s*/g, ' ')}`);
     if (t.note) for (const l of t.note.split('\n')) out.push('    ' + l);
@@ -124,6 +124,8 @@ function tdDays(a, b) { // дней от a до b
 }
 function tdNowStr() { const d = new Date(); return tdDate(d) + ' ' + tdPad(d.getHours()) + ':' + tdPad(d.getMinutes()); }
 // «14 дек, 09:00»
+// «20 дек» или «20 дек, 18:00»
+function tdShowDT(d, time) { return tdShowDate(d) + (time ? ', ' + time : ''); }
 function tdShowRemind(r) { return tdShowDate(r.slice(0, 10)) + ', ' + r.slice(11); }
 
 // Следующая дата повтора. day — «родное» число месяца: у ежемесячной задачи на 31-е
@@ -291,6 +293,9 @@ function tdFromMs(r) {
 //   env   — icon(el, names, fallback), notice(text), prompt(title, value) → Promise<строка|null>,
 //           confirm(text) → Promise<bool>, scroller() — элемент с прокруткой;
 //   state — { listName, onState(state) } — что запомнить между запусками.
+// Конфликтные копии, предупреждение о которых скрыли. Живёт до перезапуска программы.
+const tdHiddenConflicts = new Set();
+
 class TodoView {
   constructor(store, env, state) {
     this.store = store;
@@ -523,7 +528,7 @@ class TodoView {
   // перетаскиванием файлов и вкладок. Двигается только запись в lists.json — файлы остаются на месте.
   dragSource(el, src) {
     el.addEventListener('pointerdown', e => {
-      if (e.button !== 0 || e.target.closest('.ohd-icon-btn')) return;            // кнопки в строке
+      if (e.button !== 0 || e.target.closest('.ohd-icon-btn, input')) return;     // кнопки и галочки в строке
       if (e.pointerType !== 'mouse' && !e.target.closest('.ohd-td-grip')) return; // пальцем — только за ручку
       this.dragStart(e, el, src);
     });
@@ -538,7 +543,8 @@ class TodoView {
         if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 5) return; // пока это клик, а не перетаскивание
         this.drag = src;
         ghost = document.body.createDiv({ cls: 'ohd-td-ghost' });
-        ghost.textContent = (src.kind === 'list' ? (this.look(src.name).icon || '☰') : '📁') + '  ' + (src.name || src.group.group);
+        ghost.textContent = src.kind === 'task' ? '○  ' + src.t.title
+          : (src.kind === 'list' ? (this.look(src.name).icon || '☰') : '📁') + '  ' + (src.name || src.group.group);
         el.addClass('is-dragging');
         this.el.addClass('is-drag');
         document.body.addClass('ohd-td-grabbing');
@@ -549,6 +555,9 @@ class TodoView {
       const node = document.elementFromPoint(ev.clientX, ev.clientY);
       const hit = node && node.closest('[data-drop]');
       target = hit && this.el.contains(hit) ? this.targets.get(hit) : null;
+      // задачу — только на задачу того же блока; список и группу — только в боковую панель
+      if (target && (src.kind === 'task') !== (target.kind === 'task')) target = null;
+      if (target && src.kind === 'task' && target.t.done !== src.t.done) target = null;
       if (target) { zone = this.dropZone(ev, hit, target); hit.addClass('drop-' + zone); }
     };
     const stop = cancel => {
@@ -587,6 +596,7 @@ class TodoView {
   }
   moveItem(src, target, zone) {
     this.drag = null;
+    if (src.kind === 'task') return this.moveTask(src, target, zone);
     const value = src.kind === 'list' ? src.name : src.group;
     if ((target.kind === 'list' && target.name === value) || (target.kind === 'group' && target.group === value)) return this.draw();
     // убрать с прежнего места
@@ -713,13 +723,18 @@ class TodoView {
 
   // ----- В центре: задачи списка -----
   drawMain(main, list) {
-    if (this.conflicts.length) {
+    if (this.conflicts.some(c => !tdHiddenConflicts.has(c.name))) {
       const w = main.createDiv({ cls: 'ohd-td-warn' });
       w.createDiv({ text: 'Syncthing создал конфликтные копии: список меняли на двух устройствах до синхронизации. Откройте копию, перенесите нужные задачи в основной список и удалите копию.' });
       for (const c of this.conflicts) {
         const a = w.createDiv({ cls: 'ohd-source-link', text: c.name });
         if (this.store.openConflict) a.addEventListener('click', () => this.store.openConflict(c.name));
       }
+      const hide = w.createEl('button', { cls: 'ohd-td-warn-close', text: '×', attr: { 'aria-label': 'Скрыть до перезапуска' } });
+      hide.addEventListener('click', () => {
+        for (const c of this.conflicts) tdHiddenConflicts.add(c.name);
+        w.remove();
+      });
     }
     if (!list) {
       main.createDiv({ cls: 'ohd-hint', text: 'Списков пока нет. Создайте новый список или импортируйте CSV из Microsoft To Do.' });
@@ -729,7 +744,7 @@ class TodoView {
     const open = list.tasks.filter(t => !t.done);
     // Избранные невыполненные — сверху (только на экране, порядок в файле не меняется). Выполненные сортируются как обычно
     if (this.opt('starTop')) open.sort((a, b) => b.important - a.important);
-    const done = list.tasks.filter(t => t.done).sort((a, b) => (b.doneDate || '').localeCompare(a.doneDate || ''));
+    const done = list.tasks.filter(t => t.done); // порядок как в файле: задачи можно перетаскивать
     this.tint(main, list);
 
     const h = main.createDiv({ cls: 'ohd-panel-header' });
@@ -753,12 +768,12 @@ class TodoView {
       const v = add.value.trim();
       if (e.key !== 'Enter' || !v) return;
       this.change(list, () => list.tasks.unshift(
-        { id: tdNewId(), title: v, done: false, important: false, repeat: '', repeatDay: 0, due: '', remind: '', created: tdToday(), doneDate: '', steps: [], note: '' }), 'add');
+        { id: tdNewId(), title: v, done: false, important: false, repeat: '', repeatDay: 0, due: '', dueTime: '', remind: '', created: tdToday(), doneDate: '', doneTime: '', steps: [], note: '' }), 'add');
     });
 
     if (open.length) {
       const ul = main.createEl('ul', { cls: 'ohd-task-list' });
-      open.forEach(t => this.fillRow(ul.createEl('li'), list, t));
+      open.forEach(t => this.taskRow(ul, list, t));
     } else {
       main.createDiv({ cls: 'ohd-hint', text: done.length ? 'Все задачи выполнены!' : 'В списке пока нет задач.' });
     }
@@ -770,9 +785,25 @@ class TodoView {
       dh.addEventListener('click', () => { this.showDone = !this.showDone; this.draw(); });
       if (this.showDone) {
         const ul = main.createEl('ul', { cls: 'ohd-task-list' });
-        done.forEach(t => this.fillRow(ul.createEl('li'), list, t));
+        done.forEach(t => this.taskRow(ul, list, t));
       }
     }
+  }
+
+  // Строка задачи, которую можно перетащить на место другой задачи того же блока (активные или выполненные)
+  taskRow(ul, list, t) {
+    const li = ul.createEl('li');
+    this.fillRow(li, list, t);
+    this.dragSource(li, { kind: 'task', list, t });
+    this.dropTarget(li, { kind: 'task', t });
+  }
+  moveTask(src, target, zone) {
+    const a = src.list.tasks;
+    if (target.t === src.t) return this.draw();
+    this.change(src.list, () => {
+      a.splice(a.indexOf(src.t), 1);
+      a.splice(a.indexOf(target.t) + (zone === 'after' ? 1 : 0), 0, src.t);
+    });
   }
 
   // Цвет списка становится акцентом его задач (галочки, счётчик, заголовок)
@@ -798,7 +829,7 @@ class TodoView {
       const next = {
         id: tdNewId(), title: t.title, done: false, important: t.important,
         repeat: t.repeat, repeatDay: t.repeatDay || tdAnchor(t),
-        due, remind, created: tdToday(), doneDate: '',
+        due, dueTime: t.dueTime, remind, created: tdToday(), doneDate: '', doneTime: '',
         steps: t.steps.map(s => ({ text: s.text, done: false })), note: t.note
       };
       list.tasks.splice(list.tasks.indexOf(t), 0, next);
@@ -806,8 +837,16 @@ class TodoView {
       t.repeatDay = 0;
       this.env.notice(`Следующая задача «${t.title}» — ` + (due ? tdShowDate(due) : 'напоминание ' + tdShowRemind(remind)));
     }
+    // Только что выполненная задача встаёт первой среди выполненных
+    if (done && !t.done) {
+      const a = list.tasks;
+      a.splice(a.indexOf(t), 1);
+      const i = a.findIndex(x => x.done);
+      a.splice(i < 0 ? a.length : i, 0, t);
+    }
     t.done = done;
     t.doneDate = done ? (date || tdToday()) : '';
+    t.doneTime = done && !date ? tdNowStr().slice(11) : (done ? t.doneTime : '');
     if (done && this.openId === t.id) this.showDone = true; // открытая задача остаётся на виду
   }
 
@@ -828,10 +867,13 @@ class TodoView {
       const d = t.steps.filter(s => s.done).length;
       this.chip(meta, ['list-checks'], `${d}/${t.steps.length}`, d === t.steps.length ? 'is-done' : '');
     }
-    if (t.due) this.chip(meta, ['calendar'], 'Срок: ' + tdShowDate(t.due), !t.done && t.due < tdToday() ? 'is-overdue' : '');
+    if (t.due) {
+      const late = t.due < tdToday() || (t.due === tdToday() && t.dueTime && t.dueTime <= tdNowStr().slice(11));
+      this.chip(meta, ['calendar'], 'Срок: ' + tdShowDT(t.due, t.dueTime), !t.done && late ? 'is-overdue' : '');
+    }
     if (t.remind) this.chip(meta, ['bell'], tdShowRemind(t.remind), !t.done && t.remind <= tdNowStr() ? 'is-overdue' : '');
     if (t.repeat) this.chip(meta, ['repeat'], TD_REPEAT.find(r => r[0] === t.repeat)[1]);
-    if (t.done && t.doneDate) this.chip(meta, ['circle-check'], 'Выполнено: ' + tdShowDate(t.doneDate));
+    if (t.done && t.doneDate) this.chip(meta, ['circle-check'], 'Выполнено: ' + tdShowDT(t.doneDate, t.doneTime));
     if (t.note) this.chip(meta, ['sticky-note'], 'Заметка');
     if (!meta.childElementCount) meta.remove();
     // Панель справа открывается кликом по любому месту строки, кроме галочки и звёздочки
@@ -867,21 +909,56 @@ class TodoView {
       () => this.change(list, () => { t.important = !t.important; }), 'ohd-td-star' + (t.important ? ' is-on' : ''));
     this.btn(top, ['x'], '×', 'Закрыть', () => { this.openId = null; this.draw(); });
 
-    // Шаги
-    for (const s of t.steps) {
+    // Шаги. Текст переносится на следующие строки (textarea растёт по высоте)
+    const grow = x => { x.style.height = 'auto'; x.style.height = x.scrollHeight + 'px'; };
+    const stepRow = (done, text) => {
       const r = p.createDiv({ cls: 'ohd-td-d-step' });
       const c = r.createEl('input', { type: 'checkbox', cls: 'ohd-check is-small' });
-      c.checked = s.done;
-      const inp = r.createEl('input', { type: 'text', value: s.text, cls: s.done ? 'ohd-strike' : '' });
+      c.checked = done;
+      const inp = r.createEl('textarea', { cls: 'ohd-td-d-steptext' + (done ? ' ohd-strike' : '') });
+      inp.rows = 1;
+      inp.value = text;
+      setTimeout(() => grow(inp));
+      inp.addEventListener('input', () => grow(inp));
+      return { r, c, inp };
+    };
+    for (const s of t.steps) {
+      const { r, c, inp } = stepRow(s.done, s.text);
       c.addEventListener('change', () => { s.done = c.checked; inp.toggleClass('ohd-strike', s.done); quiet(); });
-      inp.addEventListener('input', () => { if (inp.value.trim()) { s.text = inp.value.trim(); quiet(); } });
+      inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); inp.blur(); } });
+      inp.addEventListener('input', () => { if (inp.value.trim()) { s.text = inp.value.replace(/\s+/g, ' ').trim(); quiet(); } });
       this.btn(r, ['x'], '×', 'Удалить шаг', () => this.change(list, () => t.steps.splice(t.steps.indexOf(s), 1)));
     }
+    // После Enter сразу появляется новая пустая строка шага с галочкой — пишем следующий шаг в ней
+    const addStep = v => this.change(list, () => { t.steps.push({ text: v, done: false }); this.stepDraft = t.id; }, 'step');
+    if (this.stepDraft === t.id) {
+      const { r, c, inp } = stepRow(false, '');
+      c.disabled = true;
+      inp.dataset.focus = 'step';
+      inp.placeholder = 'Следующий шаг';
+      inp.addEventListener('keydown', e => {
+        if (e.key === 'Escape') { inp.value = ''; inp.blur(); return; }
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        const v = inp.value.replace(/\s+/g, ' ').trim();
+        inp.dataset.saved = '1'; // строку пересоздаст перерисовка — blur ниже уже не нужен
+        if (v) addStep(v); else inp.blur();
+      });
+      // Ушли из строки: непустой текст сохраняется шагом, пустая строка исчезает
+      inp.addEventListener('blur', () => {
+        if (inp.dataset.saved || this.stepDraft !== t.id) { if (!inp.value.trim()) this.stepDraft = null; return; }
+        this.stepDraft = null;
+        const v = inp.value.replace(/\s+/g, ' ').trim();
+        if (v) { t.steps.push({ text: v, done: false }); quiet(); c.disabled = false; inp.placeholder = ''; }
+        else r.remove();
+      });
+    }
     const ns = p.createEl('input', { type: 'text', cls: 'ohd-td-d-newstep', placeholder: '+ Добавить шаг' });
-    ns.dataset.focus = 'step';
     ns.addEventListener('keydown', e => {
       const v = ns.value.trim();
-      if (e.key === 'Enter' && v) this.change(list, () => t.steps.push({ text: v, done: false }), 'step');
+      if (e.key !== 'Enter') return;
+      e.preventDefault(); // иначе этот же Enter попадёт в новую строку шага
+      if (v) addStep(v);
     });
 
     p.createDiv({ cls: 'ohd-td-d-sep' });
@@ -897,6 +974,7 @@ class TodoView {
       f.createSpan({ cls: 'ohd-td-field-label', text: label });
       const d = f.createEl('input', { type: 'date', value });
       d.min = '1900-01-01'; d.max = '2100-12-31';
+      const res = { f, d };
       const clear = this.btn(f, ['x'], '×', 'Очистить', e => { e.preventDefault(); d.value = ''; d.dispatchEvent(new Event('change')); }, 'ohd-td-clear');
       clear.toggleClass('is-hidden', !value);
       d.addEventListener('blur', () => { if (d.value && !okDate(d.value)) d.value = value; });
@@ -905,18 +983,48 @@ class TodoView {
         if (set(d.value)) return; // задача перерисована целиком
         f.toggleClass('has-value', !!d.value);
         clear.toggleClass('is-hidden', !d.value);
+        if (res.onDate) res.onDate(d.value);
         quiet();
       });
+      return res;
     };
-    field(['circle-check'], 'Выполнено', t.doneDate, v => {
+    // Время к дате: «—» = без времени. Строка видна, только когда дата задана
+    const step = this.opt('exactMinutes') ? 1 : 5;
+    const timeRow = (fld, time, set) => {
+      const w = p.createDiv({ cls: 'ohd-td-remind-time' });
+      w.createSpan({ cls: 'ohd-td-field-label', text: 'Время' });
+      const [h0, m0] = time ? time.split(':') : ['', '00'];
+      const hs = w.createEl('select', { cls: 'dropdown' });
+      hs.createEl('option', { text: '—', value: '' });
+      for (let i = 0; i < 24; i++) hs.createEl('option', { text: tdPad(i), value: tdPad(i) });
+      hs.value = h0;
+      w.createSpan({ text: ':' });
+      const ms = w.createEl('select', { cls: 'dropdown' });
+      const mins = [];
+      for (let i = 0; i < 60; i += step) mins.push(tdPad(i));
+      if (!mins.includes(m0)) mins.push(m0), mins.sort();
+      for (const v of mins) ms.createEl('option', { text: v, value: v });
+      ms.value = m0;
+      ms.disabled = !h0;
+      const upd = () => { ms.disabled = !hs.value; set(hs.value ? hs.value + ':' + ms.value : ''); quiet(); };
+      hs.addEventListener('change', upd);
+      ms.addEventListener('change', upd);
+      w.toggleClass('is-hidden', !fld.d.value);
+      fld.onDate = v => { w.toggleClass('is-hidden', !v); if (!v) { hs.value = ''; ms.disabled = true; } };
+      fld.f.after(w);
+    };
+    const doneF = field(['circle-check'], 'Выполнено', t.doneDate, v => {
       if (v && !t.done && t.repeat) return this.change(list, () => this.setDone(list, t, true, v)); // появится следующая
       t.doneDate = v;
+      if (!v) t.doneTime = '';
       t.done = !!v;
       cb.checked = t.done;
       title.toggleClass('ohd-strike', t.done);
       if (v) this.showDone = true;
     }, 'Если забыли отметить задачу вовремя — поставьте настоящий день выполнения. Пустое поле — задача не выполнена.', 'is-done-field');
-    field(['calendar'], 'Срок', t.due, v => { t.due = v; t.repeatDay = tdAnchor(t); });
+    timeRow(doneF, t.doneTime, v => { t.doneTime = v; });
+    const dueF = field(['calendar'], 'Срок', t.due, v => { t.due = v; if (!v) t.dueTime = ''; t.repeatDay = tdAnchor(t); });
+    timeRow(dueF, t.dueTime, v => { t.dueTime = v; });
 
     // Напоминание: своя дата и время, не зависит от срока. Время — списками (без прокрутки поля)
     const rm = p.createEl('div', { cls: 'ohd-td-remind' });
